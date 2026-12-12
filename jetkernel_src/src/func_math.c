@@ -528,29 +528,34 @@ double integrale_trap_log_struct(double (*pf) (struct blob *, double x), struct 
     //per evitare errori di arrotondamento
     //sulla griglia logaritmica
 
+    // Every interior node is the end of one interval and the start of the next, with the same pow() argument, so
+    // pf is evaluated once per node and the value carried over (pf is a pure function of (pt, x)). The intervals are
+    // still summed in the original order: first, last, then the middle ones.
+    double f0, f1, f_last_start, f_b, f_k, f_k1;
     ordinata = a;
     log10_a=log10(a);
     ordinata1 = pow(10,log10_a+(delta * ((1) / ((double) n_intervalli - 1))));
     griglia = ordinata1 - ordinata;
-    //printf("n_int=%e oridinata=%e ordinata1=%e,griglia=%e \n",n_intervalli,ordinata,ordinata1,griglia);
-    integr += griglia * (pf(pt, ordinata) + pf(pt, ordinata1));
+    f0 = pf(pt, ordinata);
+    f1 = pf(pt, ordinata1);
+    integr += griglia * (f0 + f1);
 
     ordinata = pow(10, log10_a+(delta * (((double) n_intervalli - 2) / ((double) n_intervalli - 1))));
     ordinata1 = b;
     griglia = ordinata1 - ordinata;
-    //printf("n_int=%e oridinata=%e ordinata1=%e griglia=%e \n",n_intervalli,ordinata,ordinata1,griglia);
-    integr += griglia * (pf(pt, ordinata) + pf(pt, ordinata1));
+    f_last_start = pf(pt, ordinata);
+    f_b = pf(pt, ordinata1);
+    integr += griglia * (f_last_start + f_b);
 
-
+    f_k = f1;
     for (k = 1; k < n_intervalli - 2; k = k + 1.0) {
         ordinata = pow(10, log10_a+(delta * (k / ((double) n_intervalli - 1))));
         ordinata1 = pow(10, log10_a+(delta * ((k + 1) / ((double) n_intervalli - 1))));
         griglia = ordinata1 - ordinata;
-        integr += griglia * (pf(pt, ordinata) + pf(pt, ordinata1));
-        //if(k==0 || k==n_intervalli-1) printf("n_int=%e k=%e,oridinata=%e,griglia=%e ba=%e\n",n_intervalli,k,ordinata,griglia,ba);
-        //printf("integr=%e\n",integr);
+        f_k1 = (k + 1 == (double) n_intervalli - 2) ? f_last_start : pf(pt, ordinata1);
+        integr += griglia * (f_k + f_k1);
+        f_k = f_k1;
     }
-    //printf("integr=%e\n",integr);
     return 0.5 * integr;
 }
 //=========================================================================================
