@@ -618,9 +618,70 @@ void set_Disk(struct blob *pt){
 //========================
 
 
+// Multi-BB annulus integral: the nodes of the log R grid of integrale_trap_log_struct(.., R_inner*1.01, R_ext, 100), the
+// interval widths and T(R) at the nodes depend only on (Cost_disk_Mulit_BB, R_inner, R_ext), not on nu. They are
+// tabulated once per parameter set (per thread) instead of being recomputed for each of the ~400 nu per evaluation.
+// Same expressions on the same values as integrale_trap_log_struct and f_planck_Multi_T, same summation order.
+#define DISK_MBB_N 100
+static __thread struct {
+	double cost, r_in, r_ext;
+	int valid;
+	double R[DISK_MBB_N], T[DISK_MBB_N], w[DISK_MBB_N - 1];
+	char out[DISK_MBB_N];  // R outside [R_inner, R_ext]: f_planck_Multi_T is 0 there
+} disk_mbb_tab;
+
+static void disk_mbb_table(struct blob *pt)
+{
+	const unsigned int n = DISK_MBB_N;
+	double a = pt->Disk.R_inner * 1.01, b = pt->Disk.R_ext, delta, log10_a, k;
+	unsigned int i;
+	if (disk_mbb_tab.valid && disk_mbb_tab.cost == pt->Disk.Cost_disk_Mulit_BB && disk_mbb_tab.r_in == pt->Disk.R_inner
+		&& disk_mbb_tab.r_ext == pt->Disk.R_ext) {
+		return;
+	}
+	delta = log10(b) - log10(a);
+	log10_a = log10(a);
+	disk_mbb_tab.R[0] = a;
+	disk_mbb_tab.R[1] = pow(10, log10_a + (delta * ((1) / ((double) n - 1))));
+	disk_mbb_tab.R[n - 2] = pow(10, log10_a + (delta * (((double) n - 2) / ((double) n - 1))));
+	disk_mbb_tab.R[n - 1] = b;
+	for (k = 2; k < n - 2; k = k + 1.0) {
+		disk_mbb_tab.R[(unsigned int) k] = pow(10, log10_a + (delta * (k / ((double) n - 1))));
+	}
+	for (i = 0; i < n - 1; i++) {
+		disk_mbb_tab.w[i] = disk_mbb_tab.R[i + 1] - disk_mbb_tab.R[i];
+	}
+	for (i = 0; i < n; i++) {
+		disk_mbb_tab.out[i] = (disk_mbb_tab.R[i] > pt->Disk.R_ext || disk_mbb_tab.R[i] < pt->Disk.R_inner);
+		disk_mbb_tab.T[i] = disk_mbb_tab.out[i] ? 0.0 : eval_T_disk(pt, disk_mbb_tab.R[i]);
+	}
+	disk_mbb_tab.cost = pt->Disk.Cost_disk_Mulit_BB;
+	disk_mbb_tab.r_in = pt->Disk.R_inner;
+	disk_mbb_tab.r_ext = pt->Disk.R_ext;
+	disk_mbb_tab.valid = 1;
+}
+
+static double disk_multi_BB_integral(struct blob *pt, double nu)
+{
+	const unsigned int n = DISK_MBB_N;
+	double f[DISK_MBB_N], integr = 0.0;
+	unsigned int i;
+	disk_mbb_table(pt);
+	for (i = 0; i < n; i++) {
+		// integrand_f_planck_Multi_T
+		f[i] = 2*pi*(disk_mbb_tab.out[i] ? 0.0 : f_planck(disk_mbb_tab.T[i], nu))*disk_mbb_tab.R[i];
+	}
+	integr += disk_mbb_tab.w[0] * (f[0] + f[1]);
+	integr += disk_mbb_tab.w[n - 2] * (f[n - 2] + f[n - 1]);
+	for (i = 1; i < n - 2; i++) {
+		integr += disk_mbb_tab.w[i] * (f[i] + f[i + 1]);
+	}
+	//pi is the angular part for a disk face
+	return pi * (0.5 * integr);
+}
+
 double Disk_Spectrum(struct blob *pt, double nu_Disk_disk_RF){
 	double I;
-	double (*pf)(struct blob *, double x);
 	I=0;
 	if (pt->core.disk == 1) {
 		// in this case we use a normalized planck function
@@ -629,11 +690,7 @@ double Disk_Spectrum(struct blob *pt, double nu_Disk_disk_RF){
 	else if (pt->core.disk == 2) {
 		//in this case we acutally integrate every annluar BB along the disk
 		
-		pf = &integrand_f_planck_Multi_T;
-		pt->Disk.nu_disk_Multi_BB = nu_Disk_disk_RF;
-		//printf("=> pt->Disk.nu_disk_Multi_BB %e\n",pt->Disk.nu_disk_Multi_BB);
-		//pi is the angular part for a disk face
-		I= pi *integrale_trap_log_struct(pf, pt, pt->Disk.R_inner * 1.01, pt->Disk.R_ext, 100);
+		I = disk_multi_BB_integral(pt, nu_Disk_disk_RF);
 	}
 	else if (pt->core.disk==3){
 		I= eval_nu_peak_Disk(pt->Disk.T_Disk)*(pt->core.mono_planck_max_factor-pt->core.mono_planck_min_factor);
