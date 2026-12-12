@@ -314,18 +314,19 @@ class JetSpecComponent(object):
         object
             Requested value.
         """
+        emiss_lim = self.get_emiss_lim()
         x,y= get_spectral_c_array_read_only(self.nu_ptr, self.nuFnu_ptr, self._blob_object.core.nu_grid_size)
   
         msk_nan = np.isnan(x)
         msk_nan += np.isnan(y)
 
         x[msk_nan] = 0.
-        y[msk_nan] = self.get_emiss_lim()
+        y[msk_nan] = emiss_lim
 
-        msk = y < self.get_emiss_lim()
-        y[msk] = self.get_emiss_lim()
+        msk = y < emiss_lim
+        y[msk] = emiss_lim
 
-        msk_zeros = y > self.get_emiss_lim()
+        msk_zeros = y > emiss_lim
 
         if lin_nu is not None:
             f_interp = interpolate.interp1d(log10(x), log10(y), bounds_error=False, kind=interp)
@@ -334,13 +335,13 @@ class JetSpecComponent(object):
             x=lin_nu
             msk_nan = np.isnan(y)
             y[msk_nan] = 0.
-            msk_zeros = y > self.get_emiss_lim()
+            msk_zeros = y > emiss_lim
             y[~msk_zeros] = 0.
 
         if log_log == True:
             msk = y <= 0.
             y[msk] = -1.0E10
-            msk_zeros = y >  self.get_emiss_lim()
+            msk_zeros = y >  emiss_lim
             x = log10(x)
             y = log10(y)
 
