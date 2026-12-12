@@ -447,12 +447,13 @@ void set_N_distr_for_Compton(struct blob * pt, double nu_in, double nu_out, int 
 // these divisions for every output frequency. The table holds the same expressions, evaluated in the same
 // order from the same inputs, so every rate is the same double as before. One table per thread (pthread key).
 //=========================================================================================
+// Structure of arrays (one array of nu_seed_size*gamma_size doubles per term) so the AVX2 loop loads contiguously.
 struct ic_k1_terms {
-    double nu_1_min, nu_1_max, cost_up, Gamma_e, cost_down, four_g2;
+    double *nu_1_min, *nu_1_max, *cost_up, *Gamma_e, *cost_down, *four_g2;
 };
 
 struct ic_k1_cache {
-    struct ic_k1_terms *tab;
+    double *tab;  // 6 consecutive arrays of seed_cap*gamma_cap doubles
     double *nu_seed, *gamma, cost;
     unsigned int seed_cap, gamma_cap, seed_size, gamma_size;
     int valid;
@@ -473,11 +474,12 @@ static void ic_k1_key_create(void) {
 }
 
 // The table for (nu_seed, gamma grid, COST_IC_K1), rebuilt only when one of them changed. NULL if out of memory.
-static const struct ic_k1_terms *ic_k1_table(struct blob *pt, const double *nu_seed, unsigned int nu_seed_size,
-                                             const double *gamma, unsigned int gamma_size) {
+static int ic_k1_table(struct ic_k1_terms *out, struct blob *pt, const double *nu_seed, unsigned int nu_seed_size,
+                       const double *gamma, unsigned int gamma_size) {
     unsigned int ID, ig;
     double g, g2, nu_in, epsilon_0, cost_k1 = pt->core.COST_IC_K1;
     struct ic_k1_cache *c;
+    size_t n = (size_t) nu_seed_size * gamma_size;
 
     pthread_once(&ic_k1_once, ic_k1_key_create);
     c = (struct ic_k1_cache *) pthread_getspecific(ic_k1_key);
@@ -485,25 +487,25 @@ static const struct ic_k1_terms *ic_k1_table(struct blob *pt, const double *nu_s
         c = (struct ic_k1_cache *) calloc(1, sizeof(struct ic_k1_cache));
         if (c == NULL || pthread_setspecific(ic_k1_key, c) != 0) {
             free(c);
-            return NULL;
+            return 0;
         }
     }
     if (c->valid && c->seed_size == nu_seed_size && c->gamma_size == gamma_size && c->cost == cost_k1
         && memcmp(c->nu_seed, nu_seed, nu_seed_size * sizeof(double)) == 0
         && memcmp(c->gamma, gamma, gamma_size * sizeof(double)) == 0) {
-        return c->tab;
+        goto fill_out;
     }
     c->valid = 0;
     if (nu_seed_size > c->seed_cap || gamma_size > c->gamma_cap) {
         free(c->tab); free(c->nu_seed); free(c->gamma);
-        c->tab = (struct ic_k1_terms *) malloc((size_t) nu_seed_size * gamma_size * sizeof(struct ic_k1_terms));
+        c->tab = (double *) malloc(6 * n * sizeof(double));
         c->nu_seed = (double *) malloc(nu_seed_size * sizeof(double));
         c->gamma = (double *) malloc(gamma_size * sizeof(double));
         if (c->tab == NULL || c->nu_seed == NULL || c->gamma == NULL) {
             free(c->tab); free(c->nu_seed); free(c->gamma);
             c->tab = NULL; c->nu_seed = NULL; c->gamma = NULL;
             c->seed_cap = c->gamma_cap = 0;
-            return NULL;
+            return 0;
         }
         c->seed_cap = nu_seed_size;
         c->gamma_cap = gamma_size;
@@ -512,15 +514,15 @@ static const struct ic_k1_terms *ic_k1_table(struct blob *pt, const double *nu_s
         nu_in = nu_seed[ID];
         epsilon_0 = HPLANCK * nu_in*one_by_MEC2;
         for (ig = 0; ig < gamma_size; ig++) {
-            struct ic_k1_terms *t = &c->tab[(size_t) ID * gamma_size + ig];
+            size_t i = (size_t) ID * gamma_size + ig;
             g = gamma[ig];
             g2 = g*g;
-            t->nu_1_min = nu_in/(4.0*g2);
-            t->nu_1_max = 4.0 * nu_in * g2 / (1.0 + 4.0*g*epsilon_0);
-            t->cost_down = cost_k1 / (4.0*(g2*g2) * nu_in);
-            t->four_g2 = 4.0*g2;
-            t->Gamma_e = 4.0*g*epsilon_0;
-            t->cost_up = cost_k1 / ((g2) *nu_in);
+            c->tab[0*n+i] = nu_in/(4.0*g2);
+            c->tab[1*n+i] = 4.0 * nu_in * g2 / (1.0 + 4.0*g*epsilon_0);
+            c->tab[4*n+i] = cost_k1 / (4.0*(g2*g2) * nu_in);
+            c->tab[5*n+i] = 4.0*g2;
+            c->tab[3*n+i] = 4.0*g*epsilon_0;
+            c->tab[2*n+i] = cost_k1 / ((g2) *nu_in);
         }
     }
     memcpy(c->nu_seed, nu_seed, nu_seed_size * sizeof(double));
@@ -529,32 +531,105 @@ static const struct ic_k1_terms *ic_k1_table(struct blob *pt, const double *nu_s
     c->gamma_size = gamma_size;
     c->cost = cost_k1;
     c->valid = 1;
-    return c->tab;
+fill_out:
+    out->nu_1_min = c->tab; out->nu_1_max = c->tab + n; out->cost_up = c->tab + 2*n;
+    out->Gamma_e = c->tab + 3*n; out->cost_down = c->tab + 4*n; out->four_g2 = c->tab + 5*n;
+    return 1;
 }
 
 // f_compton_K1 with the (nu_IC_in, g) terms from the table: the same operations on the same values.
-static inline __attribute__((always_inline)) double f_compton_K1_tab(const struct ic_k1_terms *t, int down_scattering, double g, double nu_IC_out,
+static inline __attribute__((always_inline)) double f_compton_K1_tab(const struct ic_k1_terms *t, size_t i, int down_scattering, double g, double nu_IC_out,
                                       double nu_IC_in) {
     double rate, a, c, k, epsilon_1;
 
     rate = 0.0;
-    if (nu_IC_out >= t->nu_1_min && nu_IC_out < nu_IC_in) {
+    if (nu_IC_out >= t->nu_1_min[i] && nu_IC_out < nu_IC_in) {
         if (down_scattering == 1) {
-            k = t->four_g2*nu_IC_out/nu_IC_in;
+            k = t->four_g2[i]*nu_IC_out/nu_IC_in;
             rate = k-1;
-            rate *= t->cost_down;
+            rate *= t->cost_down[i];
         }
     }
-    if (nu_IC_out >= nu_IC_in && nu_IC_out <= t->nu_1_max) {
+    if (nu_IC_out >= nu_IC_in && nu_IC_out <= t->nu_1_max[i]) {
         epsilon_1 = HPLANCK * nu_IC_out*one_by_MEC2;
         k = nu_IC_out / (nu_IC_in * 4.0 *( g*g - epsilon_1*g));
         a = 2.0 * k * log(k) ;
         a = a + (1+2*k)*(1-k);
-        c = 0.5*(1-k)*(t->Gamma_e*k)*(t->Gamma_e*k)/(1+4.0*k*t->Gamma_e);
+        c = 0.5*(1-k)*(t->Gamma_e[i]*k)*(t->Gamma_e[i]*k)/(1+4.0*k*t->Gamma_e[i]);
         rate = a+c;
-        rate *= t->cost_up;
+        rate *= t->cost_up[i];
     }
     return rate;
+}
+
+// integrand[ig] = kernel * Ne for ig in [start, n); r is the table offset of this seed row.
+static void ic_k1_row_scalar(const struct ic_k1_terms *t, size_t r, int down, const double *gam, const double *Ne,
+                             double *integrand, unsigned int start, unsigned int n, double nu_out, double nu_in) {
+    for (unsigned int ig = start; ig < n; ig++) {
+        integrand[ig] = f_compton_K1_tab(t, r + ig, down, gam[ig], nu_out, nu_in) * Ne[ig];
+    }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+// AVX2 (no FMA: every operation is an explicit IEEE mul/add/div, same order as the scalar code; log stays libm per lane).
+__attribute__((target("avx2")))
+static void ic_k1_row_avx2(const struct ic_k1_terms *t, size_t r, int down, const double *gam, const double *Ne,
+                           double *integrand, unsigned int start, unsigned int n, double nu_out, double nu_in) {
+    const __m256d vout = _mm256_set1_pd(nu_out), vin = _mm256_set1_pd(nu_in);
+    const __m256d one = _mm256_set1_pd(1.0), two = _mm256_set1_pd(2.0), four = _mm256_set1_pd(4.0), half = _mm256_set1_pd(0.5);
+    const double epsilon_1 = HPLANCK * nu_out*one_by_MEC2;
+    const __m256d veps = _mm256_set1_pd(epsilon_1);
+    const int out_lt_in = nu_out < nu_in, out_ge_in = nu_out >= nu_in;
+    unsigned int ig = start;
+    for (; ig + 4 <= n; ig += 4) {
+        size_t i = r + ig;
+        __m256d rate = _mm256_setzero_pd();
+        if (out_lt_in && down == 1) {
+            __m256d m = _mm256_cmp_pd(vout, _mm256_loadu_pd(t->nu_1_min + i), _CMP_GE_OQ);
+            if (_mm256_movemask_pd(m)) {
+                __m256d k = _mm256_div_pd(_mm256_mul_pd(_mm256_loadu_pd(t->four_g2 + i), vout), vin);
+                __m256d d = _mm256_mul_pd(_mm256_sub_pd(k, one), _mm256_loadu_pd(t->cost_down + i));
+                rate = _mm256_and_pd(d, m);
+            }
+        }
+        if (out_ge_in) {
+            __m256d m = _mm256_cmp_pd(vout, _mm256_loadu_pd(t->nu_1_max + i), _CMP_LE_OQ);
+            int mm = _mm256_movemask_pd(m);
+            if (mm) {
+                __m256d g = _mm256_loadu_pd(gam + ig), Ge = _mm256_loadu_pd(t->Gamma_e + i);
+                __m256d k = _mm256_div_pd(vout, _mm256_mul_pd(_mm256_mul_pd(vin, four),
+                                          _mm256_sub_pd(_mm256_mul_pd(g, g), _mm256_mul_pd(veps, g))));
+                double kk[4] __attribute__((aligned(32))), lg[4] __attribute__((aligned(32)));
+                _mm256_store_pd(kk, k);
+                for (int j = 0; j < 4; j++) lg[j] = ((mm >> j) & 1) ? log(kk[j]) : 0.0;
+                __m256d a = _mm256_mul_pd(_mm256_mul_pd(two, k), _mm256_load_pd(lg));
+                __m256d omk = _mm256_sub_pd(one, k);
+                a = _mm256_add_pd(a, _mm256_mul_pd(_mm256_add_pd(one, _mm256_mul_pd(two, k)), omk));
+                __m256d gk = _mm256_mul_pd(Ge, k);
+                __m256d c = _mm256_div_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(half, omk), gk), gk),
+                                          _mm256_add_pd(one, _mm256_mul_pd(_mm256_mul_pd(four, k), Ge)));
+                __m256d up = _mm256_mul_pd(_mm256_add_pd(a, c), _mm256_loadu_pd(t->cost_up + i));
+                rate = _mm256_blendv_pd(rate, up, m);
+            }
+        }
+        _mm256_storeu_pd(integrand + ig, _mm256_mul_pd(rate, _mm256_loadu_pd(Ne + ig)));
+    }
+    ic_k1_row_scalar(t, r, down, gam, Ne, integrand, ig, n, nu_out, nu_in);
+}
+#endif
+
+static int ic_k1_use_avx2(void) {
+    static int v = -1;
+    if (v < 0) {
+#if defined(__x86_64__) && defined(__GNUC__)
+        const char *e = getenv("JETSET_NO_SIMD");
+        v = __builtin_cpu_supports("avx2") && !(e != NULL && e[0] == '1');
+#else
+        v = 0;
+#endif
+    }
+    return v;
 }
 
 //=========================================================================================
@@ -586,9 +661,10 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
     }
 
     set_N_distr_for_Compton(pt, b, nu_IC_out, stat_frame, Ne_IC, griglia_gamma_Ne_log_IC);
-    const struct ic_k1_terms *k1_tab = NULL;
+    struct ic_k1_terms k1_t;
+    int have_k1_tab = 0;
     if (pt->core.bulk_compton == 0) {
-        k1_tab = ic_k1_table(pt, nu_seed, nu_seed_size, griglia_gamma_Ne_log_IC, gamma_grid_size);
+        have_k1_tab = ic_k1_table(&k1_t, pt, nu_seed, nu_seed_size, griglia_gamma_Ne_log_IC, gamma_grid_size);
     }
 
     // Ne_IC does not depend on the seed point. It is exactly 0 from gamma_end up (above the electron gamma_max), so
@@ -627,13 +703,17 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
                 for (ID_gamma = 0; ID_gamma < gamma_start; ID_gamma++) {
                     Integrand_over_gamma_grid[ID_gamma] = 0.0;
                 }
-                if (k1_tab != NULL) {
-                    const struct ic_k1_terms *row = &k1_tab[(size_t) ID * gamma_grid_size];
+                if (have_k1_tab) {
+                    size_t r = (size_t) ID * gamma_grid_size;
                     int down = pt->core.do_IC_down_scattering;
-                    for (ID_gamma = gamma_start; ID_gamma < gamma_end; ID_gamma++) {
-                        ic_kernel = f_compton_K1_tab(&row[ID_gamma], down, griglia_gamma_Ne_log_IC[ID_gamma], nu_IC_out, nu_IC_in);
-                        Integrand_over_gamma_grid[ID_gamma] = ic_kernel * Ne_IC[ID_gamma];
-                    }
+#if defined(__x86_64__) && defined(__GNUC__)
+                    if (ic_k1_use_avx2()) {
+                        ic_k1_row_avx2(&k1_t, r, down, griglia_gamma_Ne_log_IC, Ne_IC, Integrand_over_gamma_grid,
+                                       gamma_start, gamma_end, nu_IC_out, nu_IC_in);
+                    } else
+#endif
+                    ic_k1_row_scalar(&k1_t, r, down, griglia_gamma_Ne_log_IC, Ne_IC, Integrand_over_gamma_grid,
+                                     gamma_start, gamma_end, nu_IC_out, nu_IC_in);
                 } else {
                     for (ID_gamma = gamma_start; ID_gamma < gamma_grid_size; ID_gamma++) {
                         ic_kernel = f_compton_K1(pt, griglia_gamma_Ne_log_IC[ID_gamma], nu_IC_out, nu_IC_in);
