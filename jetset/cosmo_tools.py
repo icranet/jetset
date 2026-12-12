@@ -95,17 +95,25 @@ class  Cosmo (object):
             Requested value.
         """
         if self._c is not None:
-            #THIS IS FIXING THE ERROR WITH PICKLED COSMO
-            #TODO: open issue on astropy!
-            try:
-                _d= self._c.luminosity_distance( z ).to('cm').value
-            except:
-                _d = self._c.luminosity_distance(z)
-                _d = _d.value*u(str(_d.unit))
-                _d = _d.to('cm').value
-        else:
-            _d = self._DL_cm.value
+            # A fit evaluates the jet at the same z on every call; astropy cosmologies are immutable, so the
+            # distance of (cosmology, z) never changes (~0.3 ms per call saved).
+            cached = getattr(self, '_DL_cache', None)
+            if cached is not None and isinstance(z, (float, int)) and cached[0] is self._c and cached[1] == z:
+                return cached[2]
+            _d = self._eval_DL_cm(z)
+            self._DL_cache = (self._c, z, _d)
+            return _d
+        return self._DL_cm.value
 
+    def _eval_DL_cm(self, z):
+        #THIS IS FIXING THE ERROR WITH PICKLED COSMO
+        #TODO: open issue on astropy!
+        try:
+            _d= self._c.luminosity_distance( z ).to('cm').value
+        except:
+            _d = self._c.luminosity_distance(z)
+            _d = _d.value*u(str(_d.unit))
+            _d = _d.to('cm').value
         return _d
     
     def _serialize_model(self):
