@@ -474,8 +474,15 @@ class EBLAbsorptionTemplate(TemplateTable2D,MultiplicativeModel):
 
         z=self.parameters.get_par_by_name('z_cosm').val
         s=self.parameters.scale_factor.val
-        model = np.exp(-s*self._func(z,log_nu).T).reshape(log_nu.shape)
-        model[np.isnan(model)]=self._zero
+        # A fit asks for the same frequencies at the same z on every call: reuse the absorption (same values).
+        cached = getattr(self, '_eval_cache', None)
+        if (cached is not None and cached[0] is self.interp_func and cached[1] == z and cached[2] == s
+                and np.array_equal(cached[3], log_nu)):
+            model = cached[4].copy()
+        else:
+            model = np.exp(-s*self._func(z,log_nu).T).reshape(log_nu.shape)
+            model[np.isnan(model)]=self._zero
+            self._eval_cache = (self.interp_func, z, s, np.array(log_nu, copy=True), model.copy())
         if get_model == True:
             if loglog == False:
                 out_model=model
