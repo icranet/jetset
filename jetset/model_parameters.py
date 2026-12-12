@@ -12,6 +12,27 @@ import inspect
 
 __all__=['ModelParameter','ModelParameterArray','Value']
 
+# A fit evaluates every dependent parameter on each likelihood call: parse each unit string and compile each
+# expression once (both immutable), instead of every time.
+_UNITS = {}
+_EXPRESSIONS = {}
+_warning_filter = None
+
+
+def _parse_unit(units):
+    key = str(units)
+    unit = _UNITS.get(key)
+    if unit is None:
+        unit = _UNITS[key] = u.Unit(key)
+    return unit
+
+
+def _compiled(expression):
+    code = _EXPRESSIONS.get(expression)
+    if code is None:
+        code = _EXPRESSIONS[expression] = compile(expression, '<string>', 'eval')
+    return code
+
 class SettingDependentParError(Exception):
     """custom error for dependent error"""
     def __init__(self, message):
@@ -597,7 +618,12 @@ class ModelParameter(object):
         #transform par name and value into a local var
         #print('working on ',self.name)
         #TODO:THIS HOLDS ONLY FOR NUMPY <1.22, should be removed
-        warnings.filterwarnings('ignore', message='invalid value encountered in reciprocal*')
+        # Kept first in the filters as before, but added only when it is not there: adding it on every call
+        # reset the warnings cache each time.
+        global _warning_filter
+        if not warnings.filters or warnings.filters[0] is not _warning_filter:
+            warnings.filterwarnings('ignore', message='invalid value encountered in reciprocal*')
+            _warning_filter = warnings.filters[0]
        
         if type(self._depending_par_expr) == str:
             _par_values = {}
@@ -605,15 +631,15 @@ class ModelParameter(object):
                 if _user_par_.adimensional:
                     _par_values[_user_par_.name] = _user_par_.val_lin
                 else:
-                    _par_values[_user_par_.name] = _user_par_.val_lin*u.Unit(str(_user_par_.units))
-            res = eval(self._depending_par_expr, {"np": np, "u": u, "__builtins__": __builtins__}, _par_values)
+                    _par_values[_user_par_.name] = _user_par_.val_lin*_parse_unit(_user_par_.units)
+            res = eval(_compiled(self._depending_par_expr), {"np": np, "u": u, "__builtins__": __builtins__}, _par_values)
         elif callable(self._depending_par_expr) is True:
             _par_values={}
             for ID, _user_par_ in enumerate(self._master_pars):
                 if _user_par_.adimensional:
                     _par_values[_user_par_.name] = _user_par_.val_lin
                 else:
-                    _par_values[_user_par_.name] = _user_par_.val_lin*u.Unit(str(_user_par_.units))
+                    _par_values[_user_par_.name] = _user_par_.val_lin*_parse_unit(_user_par_.units)
             res=self._depending_par_expr(**_par_values)
      
         _unit = None
