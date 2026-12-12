@@ -469,7 +469,7 @@ static void ic_k1_cache_free(void *p) {
 }
 
 static void ic_k1_key_create(void) {
-    pthread_key_create(&ic_k1_key, ic_k1_cache_free);  // threads made per evaluation free theirs on exit
+    pthread_key_create(&ic_k1_key, ic_k1_cache_free);  // pool workers free theirs on exit
 }
 
 // The table for (nu_seed, gamma grid, COST_IC_K1), rebuilt only when one of them changed. NULL if out of memory.
