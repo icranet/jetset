@@ -3,6 +3,7 @@
 __author__ = "Andrea Tramacere"
 
 import os
+import ctypes
 import numpy as np
 from inspect import signature
 from numba import njit
@@ -1048,9 +1049,8 @@ class EmittersDistribution(BaseEmittersDistribution):
                 raise RuntimeError('emitters type', self.emitters_type, 'not valid')
 
             size = self._jet._blob.emitters.gamma_grid_size
-            self._gamma_grid = np.zeros(size)
-            for ID in range(size):
-                self._gamma_grid[ID] = BlazarSED.get_elec_array(gamma_ptr, self._jet._blob, ID)
+            # the gamma_grid_size doubles of the C grid in one copy, not one SWIG call each
+            self._gamma_grid = np.frombuffer((ctypes.c_double * size).from_address(int(gamma_ptr)), dtype=np.float64).copy()
             self._gamma_grid_size=self._jet.gamma_grid_size
            
 
