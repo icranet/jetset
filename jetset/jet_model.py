@@ -1203,6 +1203,14 @@ class JetBase(Model):
 
     def _update_spectral_components(self,tau=None):
         for ID,s in enumerate(self._spectral_components_list):
+            if s._blob_object is self._blob:
+                # Same blob: its spectral grids are static arrays, so the component's pointers are still valid.
+                # Re-apply what a new component would (state on the blob, tau) instead of rebuilding it, which
+                # parsed astropy units on every evaluation. Its SED keeps the last fill until the next fill_SED.
+                s._tau = tau
+                if s._var_name is not None:
+                    s.state = s.state
+                continue
             self._spectral_components_list[ID]= JetSpecComponent(self, s.name, self._blob, var_name=s._var_name, state_dict=s._state_dict, state=s.state, tau=tau)
             self._spectral_components_list[ID].hidden = s.hidden
             setattr(self.spectral_components, self._spectral_components_list[ID].name, self._spectral_components_list[ID])
