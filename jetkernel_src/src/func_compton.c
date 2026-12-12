@@ -533,7 +533,7 @@ static const struct ic_k1_terms *ic_k1_table(struct blob *pt, const double *nu_s
 }
 
 // f_compton_K1 with the (nu_IC_in, g) terms from the table: the same operations on the same values.
-static inline double f_compton_K1_tab(const struct ic_k1_terms *t, int down_scattering, double g, double nu_IC_out,
+static inline __attribute__((always_inline)) double f_compton_K1_tab(const struct ic_k1_terms *t, int down_scattering, double g, double nu_IC_out,
                                       double nu_IC_in) {
     double rate, a, c, k, epsilon_1;
 
@@ -591,6 +591,14 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
         k1_tab = ic_k1_table(pt, nu_seed, nu_seed_size, griglia_gamma_Ne_log_IC, gamma_grid_size);
     }
 
+    // Ne_IC does not depend on the seed point. It is exactly 0 from gamma_end up (above the electron gamma_max), so
+    // there the kernel*Ne product is a zero (the kernel is finite) and is not evaluated: the entries stay at the
+    // calloc 0.0, and the Simpson sum gives the same double for a +0 and a -0 term.
+    unsigned int gamma_end = gamma_grid_size;
+    while (gamma_end > 0 && Ne_IC[gamma_end - 1] == 0.0) {
+        gamma_end--;
+    }
+
     for (ID = 0; ID < nu_seed_size; ID++) {
         if (nu_seed[ID] <= b && nu_seed[ID] >= a) {
             nu_IC_in = nu_seed[ID];
@@ -622,7 +630,7 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
                 if (k1_tab != NULL) {
                     const struct ic_k1_terms *row = &k1_tab[(size_t) ID * gamma_grid_size];
                     int down = pt->core.do_IC_down_scattering;
-                    for (ID_gamma = gamma_start; ID_gamma < gamma_grid_size; ID_gamma++) {
+                    for (ID_gamma = gamma_start; ID_gamma < gamma_end; ID_gamma++) {
                         ic_kernel = f_compton_K1_tab(&row[ID_gamma], down, griglia_gamma_Ne_log_IC[ID_gamma], nu_IC_out, nu_IC_in);
                         Integrand_over_gamma_grid[ID_gamma] = ic_kernel * Ne_IC[ID_gamma];
                     }
