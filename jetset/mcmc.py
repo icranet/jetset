@@ -1123,8 +1123,9 @@ def emcee_log_like(theta,fit_model,data,use_UL,par_array,loglog):
         for pi in range(len(theta)):
             
             
-            par_array[pi].val=theta[pi]
-            fit_model.parameters.set_par(model_name= par_array[pi].model.name,par_name=par_array[pi].name,val=par_array[pi].val)
+            # one set: the parameter is the object set_par reaches by name, a second set of the same value repeated
+            # its dependent parameters and the jetkernel assignment
+            fit_model.parameters.set_par(model_name= par_array[pi].model.name,par_name=par_array[pi].name,val=theta[pi])
             if np.isnan(theta[pi]):
                 _warn=True
     except Exception:
