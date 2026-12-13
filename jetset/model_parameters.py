@@ -733,9 +733,9 @@ class ModelParameter(object):
                 
                 raise ValueError
 
-        if self.fit_range is not None:
-            self.fit_range_max=self.fit_range[1]
-            self.fit_range_min=self.fit_range[0]
+        # fit_range always returns [fit_range_min, fit_range_max], so copying
+        # its entries back here is a no-op. Keep the property for the public
+        # API, but skip the two redundant setattr calls on every set().
  
         self.val_last_call=self.val    
         
@@ -1765,6 +1765,12 @@ class ModelParameterArray(object):
         item : the :class:`ModelParameter` element of the `par_array` with the corresponding name
         
         """
+        # add_par/del_par keep properties in sync with par_array, so the common
+        # string lookup can avoid the linear scan (fall back if it is stale).
+        if type(name) is str:
+            _par = self.properties.get(name)
+            if _par is not None and _par.name == name:
+                return _par
         for pi in range(len(self.par_array)):
             if self.par_array[pi].name==name:
                 return self.par_array[pi]

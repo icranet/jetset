@@ -144,11 +144,22 @@ class JetParameter(ModelParameter):
                               'redshift']
 
         self._is_in_jetkernel=is_in_jetkernel
+        # Resolved (struct, name) -> (struct, name, parent, leaf) cache used by
+        # assign_val_to_jetkernel. _model._blob is replaced on load/decode, so
+        # the struct identity is part of the key.
+        self._jetkernel_assign_cache = None
         super(JetParameter,self).__init__(allowed_par_types=_allowed_par_types,  **keywords)
 
         if 'val' in keywords.keys():
             val=keywords['val']
             self.assign_val_to_jetkernel(self.name,val)
+
+    def __getstate__(self):
+        # The assign cache holds a reference to the SWIG blob (not picklable);
+        # it is only an acceleration structure and is rebuilt on first use.
+        state = self.__dict__.copy()
+        state['_jetkernel_assign_cache'] = None
+        return state
 
     #@safe_run
     def set(self,**keywords):
@@ -187,11 +198,34 @@ class JetParameter(ModelParameter):
         _jetkernel_struct = getattr(self._model, self._jetkernel_struct_name)
 
         if self._is_in_jetkernel:
-            if '.' in name:
-                b = get_nested_attr(_jetkernel_struct, name)
-            elif hasattr(_jetkernel_struct,name):
-                b=getattr(_jetkernel_struct,name)
+            # Resolving a dotted name walks and splits the string twice (read
+            # and write). The parent struct and the leaf name are stable while
+            # the model keeps the same blob, so cache them.
+            cache = getattr(self, '_jetkernel_assign_cache', None)
+            if cache is not None and cache[0] is _jetkernel_struct and cache[1] == name:
+                _parent = cache[2]
+                _leaf = cache[3]
+                b = getattr(_parent, _leaf) if _parent is not None else None
+            elif '.' in name:
+                _parts = name.split('.')
+                _parent = get_nested_attr(_jetkernel_struct, '.'.join(_parts[:-1]))
+                _leaf = _parts[-1]
+                if _parent is None:
+                    # Reproduce the AttributeError of the original full walk.
+                    b = get_nested_attr(_jetkernel_struct, name)
+                else:
+                    b = getattr(_parent, _leaf)
+                    self._jetkernel_assign_cache = (_jetkernel_struct, name, _parent, _leaf)
+            elif hasattr(_jetkernel_struct, name):
+                _parent = _jetkernel_struct
+                _leaf = name
+                b = getattr(_jetkernel_struct, name)
+                self._jetkernel_assign_cache = (_jetkernel_struct, name, _parent, _leaf)
             else:
+                # Preserve the per-call hasattr() fallback: the attribute
+                # may be created later by another part of the code.
+                _parent = None
+                _leaf = None
                 b = None
 
             if b is not None:
@@ -208,10 +242,8 @@ class JetParameter(ModelParameter):
                 elif type(b)==str:
                     val=val
 
-                if '.' in name:
-                    set_nested_attr(_jetkernel_struct, name, val)
-                else:
-                    setattr(_jetkernel_struct,name,val)
+                if _parent is not None:
+                    setattr(_parent,_leaf,val)
 
 
 class JetModelParameterArray(ModelParameterArray):

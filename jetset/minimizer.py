@@ -1046,7 +1046,7 @@ def _eval_res(data, model, data_error, UL, use_UL=False,sig_x_term=None):
     res = (data - model) / (data_error)
     res_UL_log = [0]
     #print('UL.sum() ',UL.sum(),use_UL)
-    if UL.sum() > 0 and use_UL is True:
+    if use_UL is True and UL.sum() > 0:
 
         res_UL_log, res_UL = _eval_res_UL(data[UL], model[UL], data_error[UL])
         #print('ress_UL', res_UL)

@@ -25,6 +25,37 @@ from .jet_kernel_tools import get_spectral_c_array_read_only
 
 __all__=['JetSeedPhotons','JetSpecComponent','SpecCompList']
 
+
+def _linear_interp_nan(x, y, x_new):
+    """Linear interpolation with NaN outside the data range.
+
+    Bit-for-bit equivalent to
+    ``scipy.interpolate.interp1d(x, y, kind='linear', bounds_error=False)(x_new)``
+    for float64, one-dimensional, strictly increasing ``x``.
+
+    With those dtypes and the default ``fill_value=nan``, scipy's ``interp1d``
+    dispatches ``_call_linear`` to ``numpy.interp``
+    (``interp1d._call_linear_np``) and then overwrites the out-of-bounds
+    entries with NaN in ``_Interpolator1D._evaluate``. Calling ``np.interp``
+    directly therefore reproduces the exact same C kernel and rounding, while
+    avoiding the per-call interp1d object construction, validation and sort.
+    x must be one-dimensional and strictly increasing.
+    """
+    x_new = np.asarray(x_new)
+    x_new_shape = x_new.shape
+    x_new = x_new.reshape(-1)
+
+    y_new = np.interp(x_new, x, y)
+
+    below = x_new < x[0]
+    above = x_new > x[-1]
+    if below.any():
+        y_new[below] = np.nan
+    if above.any():
+        y_new[above] = np.nan
+
+    return y_new.reshape(x_new_shape)
+
 class JetSeedPhotons(object):
     """JetSeedPhotons class."""
     def __init__(self,name,blob_object,var_name=None):
@@ -326,11 +357,14 @@ class JetSpecComponent(object):
         msk = y < emiss_lim
         y[msk] = emiss_lim
 
-        msk_zeros = y > emiss_lim
-
         if lin_nu is not None:
-            f_interp = interpolate.interp1d(log10(x), log10(y), bounds_error=False, kind=interp)
-            y = np.power(10., f_interp(log10(lin_nu)))
+            x_log = log10(x)
+            y_log = log10(y)
+            if interp == 'linear' and x.size > 1 and np.all(x_log[1:] > x_log[:-1]):
+                y = np.power(10., _linear_interp_nan(x_log, y_log, log10(lin_nu)))
+            else:
+                f_interp = interpolate.interp1d(x_log, y_log, bounds_error=False, kind=interp)
+                y = np.power(10., f_interp(log10(lin_nu)))
             #y=np.interp(log10(lin_nu), log10(x), log10(y),np.nan,np.nan)
             x=lin_nu
             msk_nan = np.isnan(y)
@@ -347,6 +381,8 @@ class JetSpecComponent(object):
 
 
         if skip_zeros is True:
+            if lin_nu is None and not (log_log == True):
+                msk_zeros = y > emiss_lim
             _x = x[msk_zeros]
             _y = y[msk_zeros]
         else:

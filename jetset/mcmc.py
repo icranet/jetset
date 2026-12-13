@@ -1111,8 +1111,6 @@ def emcee_log_like(theta,fit_model,data,use_UL,par_array,loglog):
     object
         Computed value.
     """
-    _warn = False
-
     theta = np.asarray(theta, dtype=float)
 
     # Fast reject before mutating model
@@ -1125,9 +1123,8 @@ def emcee_log_like(theta,fit_model,data,use_UL,par_array,loglog):
             
             # one set: the parameter is the object set_par reaches by name, a second set of the same value repeated
             # its dependent parameters and the jetkernel assignment
-            fit_model.parameters.set_par(model_name= par_array[pi].model.name,par_name=par_array[pi].name,val=theta[pi])
-            if np.isnan(theta[pi]):
-                _warn=True
+            _par = par_array[pi]
+            fit_model.parameters.set_par(model_name= _par.model.name,par_name=_par.name,val=theta[pi])
     except Exception:
         # Parameter-setting failure
         return -1e100

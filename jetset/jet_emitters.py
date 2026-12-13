@@ -430,8 +430,7 @@ class BaseEmittersDistribution(object):
         #         self.n_gamma_e_inj = np.zeros(self._gamma_grid_size)
 
         if self.emitters_type == 'electrons':
-            self.gamma_e = np.zeros(self._gamma_grid_size)
-            self.n_gamma_e = np.zeros(self._gamma_grid_size)
+            # the zeros arrays were immediately replaced below; do not allocate them
             self.gamma_e = self._gamma_grid
             self.n_gamma_e = self.f
 
@@ -439,8 +438,6 @@ class BaseEmittersDistribution(object):
             self.n_gamma_e[np.isinf(self.n_gamma_e)] = 0
 
         if self.emitters_type == 'protons':
-            self.gamma_p = np.zeros(self._gamma_grid_size)
-            self.n_gamma_p = np.zeros(self._gamma_grid_size)
             if self._secondaries_done is False:
                 self.gamma_e_second_inj = np.zeros(self._gamma_grid_size)
                 self.n_gamma_e_second_inj = np.zeros(self._gamma_grid_size)
