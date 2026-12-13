@@ -801,6 +801,161 @@ static void ic_k1_row_avx2(const struct ic_k1_terms *t, size_t r, int down, cons
     }
     ic_k1_row_scalar(t, r, down, gam, Ne, integrand, ig, n, nu_out, nu_in);
 }
+
+__attribute__((noinline, cold))
+static void ic_log8d_fallback(const double *xs, double *rs, unsigned int sm) {
+    for (int j = 0; j < 8; j++) {
+        if (!((sm >> j) & 1U)) rs[j] = log(xs[j]);
+    }
+}
+
+// 8-wide AVX-512 exact-rounded log(x) using the same 128-entry IC_LOG_TAB + Estrin poly + Ziv check.
+// Guarantees 0-ULP bit-for-bit identity with libm log() across all inputs.
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static inline __m512d ic_log8d_exact_avx512(__m512d vx) {
+    const __m512i vix = _mm512_castpd_si512(vx);
+    const __m512i vbase = _mm512_set1_epi64(0x3fe6900000000000LL);
+    const __m512i vtmp = _mm512_sub_epi64(vix, vbase);
+
+    const __mmask8 m_normal = _mm512_cmpgt_epi64_mask(vix, _mm512_set1_epi64(0x000fffffffffffffLL))
+                            & _mm512_cmpgt_epi64_mask(_mm512_set1_epi64(0x7ff0000000000000LL), vix);
+
+    __m512d vk = _mm512_cvtepi64_pd(_mm512_srai_epi64(vtmp, 52));
+    __m512i vi64 = _mm512_and_si512(_mm512_srli_epi64(vtmp, 45), _mm512_set1_epi64(127));
+    __m256i vidx = _mm512_cvtepi64_epi32(_mm512_slli_epi64(vi64, 2));
+
+    __m512i vz_bits = _mm512_add_epi64(_mm512_and_si512(vtmp, _mm512_set1_epi64(0x000fffffffffffffLL)), vbase);
+    __m512d vz = _mm512_castsi512_pd(vz_bits);
+
+    __m512d vinv_c  = _mm512_i32gather_pd(vidx, &IC_LOG_TAB[0].inv_c, 8);
+    __m512d vlog_hi = _mm512_i32gather_pd(vidx, &IC_LOG_TAB[0].hi, 8);
+    __m512d vlog_lo = _mm512_i32gather_pd(vidx, &IC_LOG_TAB[0].lo, 8);
+
+    const __m512d one = _mm512_set1_pd(1.0);
+    __m512d r = _mm512_fmsub_pd(vz, vinv_c, one);
+
+    __m512d t = _mm512_fmadd_pd(vk, _mm512_set1_pd(IC_LN2_HI), vlog_hi);
+    __m512d hi = _mm512_add_pd(t, r);
+    __m512d err = _mm512_add_pd(_mm512_sub_pd(t, hi), r);
+
+    __m512d r2 = _mm512_mul_pd(r, r);
+    __m512d r3 = _mm512_mul_pd(r2, r);
+    __m512d p0 = _mm512_fmadd_pd(r, _mm512_set1_pd(-0.25), _mm512_set1_pd(1.0/3.0));
+    __m512d p1 = _mm512_fmadd_pd(r, _mm512_set1_pd(-1.0/6.0), _mm512_set1_pd(1.0/5.0));
+    __m512d p2 = _mm512_fmadd_pd(r, _mm512_set1_pd(-0.125), _mm512_set1_pd(1.0/7.0));
+    __m512d p  = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r2, p2, p1), p0);
+
+    __m512d lo = _mm512_fmadd_pd(vk, _mm512_set1_pd(IC_LN2_LO), vlog_lo);
+    lo = _mm512_add_pd(lo, err);
+    lo = _mm512_fmadd_pd(r3, p, lo);
+
+    __m512d hr2 = _mm512_mul_pd(_mm512_set1_pd(-0.5), r2);
+    __m512d hi2 = _mm512_add_pd(hi, hr2);
+    __m512d err2 = _mm512_add_pd(_mm512_sub_pd(hi, hi2), hr2);
+    lo = _mm512_add_pd(lo, err2);
+
+    __m512d res = _mm512_add_pd(hi2, lo);
+    __m512d rem = _mm512_add_pd(_mm512_sub_pd(hi2, res), lo);
+
+    const __m512i exp_mask = _mm512_set1_epi64(0x7ff0000000000000LL);
+    __m512i res_exp = _mm512_and_si512(_mm512_castpd_si512(res), exp_mask);
+    __mmask8 m_exp = _mm512_cmpgt_epi64_mask(res_exp, _mm512_set1_epi64(53LL << 52));
+    __m512d ulp = _mm512_castsi512_pd(_mm512_sub_epi64(res_exp, _mm512_set1_epi64(52LL << 52)));
+    __m512d abs_rem = _mm512_abs_pd(rem);
+    __mmask8 m_rem = _mm512_cmp_pd_mask(abs_rem, _mm512_mul_pd(_mm512_set1_pd(0.475), ulp), _CMP_LT_OQ);
+    __mmask8 safe = m_rem & m_normal & m_exp;
+    if (__builtin_expect(safe != 0xFF, 0)) {
+        double xs[8] __attribute__((aligned(64))), rs[8] __attribute__((aligned(64)));
+        _mm512_store_pd(xs, vx);
+        _mm512_store_pd(rs, res);
+        ic_log8d_fallback(xs, rs, (unsigned int) safe);
+        res = _mm512_load_pd(rs);
+    }
+    return res;
+}
+
+// 8-wide AVX-512 IC kernel row (fp-contract=off so IC kernel mul/add stay exact IEEE).
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"), optimize("fp-contract=off")))
+static void ic_k1_row_avx512(const struct ic_k1_terms *t, size_t r, int down, const double *gam, const double *Ne,
+                             double *integrand, unsigned int start, unsigned int n, double nu_out, double nu_in) {
+    const __m512d vout = _mm512_set1_pd(nu_out), vin = _mm512_set1_pd(nu_in);
+    const __m512d one = _mm512_set1_pd(1.0), two = _mm512_set1_pd(2.0), four = _mm512_set1_pd(4.0), half = _mm512_set1_pd(0.5);
+    const __m512d zero = _mm512_setzero_pd();
+    unsigned int ig = start;
+    if (nu_out >= nu_in) {
+        const double epsilon_1 = HPLANCK * nu_out * one_by_MEC2;
+        const __m512d veps = _mm512_set1_pd(epsilon_1);
+        const __m512d v4in = _mm512_mul_pd(vin, four);
+        for (; ig + 8 <= n; ig += 8) {
+            size_t i = r + ig;
+            __mmask8 m = _mm512_cmp_pd_mask(vout, _mm512_loadu_pd(t->nu_1_max + i), _CMP_LE_OQ);
+            if (__builtin_expect(m == 0, 0)) {
+                _mm512_storeu_pd(integrand + ig, zero);
+                continue;
+            }
+            __m512d g = _mm512_loadu_pd(gam + ig), Ge = _mm512_loadu_pd(t->Gamma_e + i);
+            __m512d k = _mm512_div_pd(vout, _mm512_mul_pd(v4in,
+                                      _mm512_sub_pd(_mm512_mul_pd(g, g), _mm512_mul_pd(veps, g))));
+            __m512d omk = _mm512_sub_pd(one, k);
+            __m512d two_k = _mm512_mul_pd(two, k);
+            __m512d poly_a = _mm512_mul_pd(_mm512_add_pd(one, two_k), omk);
+            __m512d gk = _mm512_mul_pd(Ge, k);
+            __m512d c = _mm512_div_pd(_mm512_mul_pd(_mm512_mul_pd(_mm512_mul_pd(half, omk), gk), gk),
+                                      _mm512_add_pd(one, _mm512_mul_pd(_mm512_mul_pd(four, k), Ge)));
+            __m512d lg = (__builtin_expect(m == 0xFF, 1))
+                         ? ic_log8d_exact_avx512(k)
+                         : ic_log8d_exact_avx512(_mm512_mask_mov_pd(one, m, k));
+            __m512d a = _mm512_add_pd(_mm512_mul_pd(two_k, lg), poly_a);
+            __m512d up = _mm512_mul_pd(_mm512_add_pd(a, c), _mm512_loadu_pd(t->cost_up + i));
+            __m512d rate = (__builtin_expect(m == 0xFF, 1)) ? up : _mm512_maskz_mov_pd(m, up);
+            _mm512_storeu_pd(integrand + ig, _mm512_mul_pd(rate, _mm512_loadu_pd(Ne + ig)));
+        }
+        if (ig < n) {
+            size_t i = r + ig;
+            __mmask8 tm = (__mmask8)((1U << (n - ig)) - 1U);
+            __m512d vmax = _mm512_maskz_loadu_pd(tm, t->nu_1_max + i);
+            __mmask8 m = _mm512_mask_cmp_pd_mask(tm, vout, vmax, _CMP_LE_OQ);
+            if (m == 0) {
+                _mm512_mask_storeu_pd(integrand + ig, tm, zero);
+            } else {
+                __m512d g = _mm512_mask_loadu_pd(one, tm, gam + ig);
+                __m512d Ge = _mm512_maskz_loadu_pd(tm, t->Gamma_e + i);
+                __m512d k = _mm512_div_pd(vout, _mm512_mul_pd(v4in,
+                                          _mm512_sub_pd(_mm512_mul_pd(g, g), _mm512_mul_pd(veps, g))));
+                __m512d omk = _mm512_sub_pd(one, k);
+                __m512d two_k = _mm512_mul_pd(two, k);
+                __m512d poly_a = _mm512_mul_pd(_mm512_add_pd(one, two_k), omk);
+                __m512d gk = _mm512_mul_pd(Ge, k);
+                __m512d c = _mm512_div_pd(_mm512_mul_pd(_mm512_mul_pd(_mm512_mul_pd(half, omk), gk), gk),
+                                          _mm512_add_pd(one, _mm512_mul_pd(_mm512_mul_pd(four, k), Ge)));
+                __m512d lg = ic_log8d_exact_avx512(_mm512_mask_mov_pd(one, m, k));
+                __m512d a = _mm512_add_pd(_mm512_mul_pd(two_k, lg), poly_a);
+                __m512d up = _mm512_mul_pd(_mm512_add_pd(a, c), _mm512_maskz_loadu_pd(tm, t->cost_up + i));
+                __m512d rate = _mm512_maskz_mov_pd(m, up);
+                _mm512_mask_storeu_pd(integrand + ig, tm, _mm512_mul_pd(rate, _mm512_maskz_loadu_pd(tm, Ne + ig)));
+            }
+        }
+        return;
+    } else if (down == 1) {
+        for (; ig + 8 <= n; ig += 8) {
+            size_t i = r + ig;
+            __mmask8 m = _mm512_cmp_pd_mask(vout, _mm512_loadu_pd(t->nu_1_min + i), _CMP_GE_OQ);
+            if (m) {
+                __m512d k = _mm512_div_pd(_mm512_mul_pd(_mm512_loadu_pd(t->four_g2 + i), vout), vin);
+                __m512d d = _mm512_mul_pd(_mm512_sub_pd(k, one), _mm512_loadu_pd(t->cost_down + i));
+                __m512d rate = _mm512_maskz_mov_pd(m, d);
+                _mm512_storeu_pd(integrand + ig, _mm512_mul_pd(rate, _mm512_loadu_pd(Ne + ig)));
+            } else {
+                _mm512_storeu_pd(integrand + ig, zero);
+            }
+        }
+    } else {
+        for (; ig + 8 <= n; ig += 8) {
+            _mm512_storeu_pd(integrand + ig, zero);
+        }
+    }
+    ic_k1_row_scalar(t, r, down, gam, Ne, integrand, ig, n, nu_out, nu_in);
+}
 #endif
 
 static int ic_k1_use_avx2(void) {
@@ -808,8 +963,13 @@ static int ic_k1_use_avx2(void) {
     if (v < 0) {
 #if defined(__x86_64__) && defined(__GNUC__)
         const char *e = getenv("JETSET_NO_SIMD");
+        const char *no512 = getenv("JETSET_NO_AVX512");
         if (e != NULL && e[0] == '1') {
             v = 0;
+        } else if (!(no512 != NULL && no512[0] == '1')
+                   && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq")
+                   && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma")) {
+            v = 3;
         } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
             v = 2;
         } else if (__builtin_cpu_supports("avx2")) {
@@ -911,7 +1071,10 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
                     int down = pt->core.do_IC_down_scattering;
 #if defined(__x86_64__) && defined(__GNUC__)
                     int simd_mode = ic_k1_use_avx2();
-                    if (simd_mode == 2) {
+                    if (simd_mode == 3) {
+                        ic_k1_row_avx512(&k1_t, r, down, griglia_gamma_Ne_log_IC, Ne_IC, Integrand_over_gamma_grid,
+                                         gamma_start, gamma_end, nu_IC_out, nu_IC_in);
+                    } else if (simd_mode == 2) {
                         ic_k1_row_avx2_fma(&k1_t, r, down, griglia_gamma_Ne_log_IC, Ne_IC, Integrand_over_gamma_grid,
                                            gamma_start, gamma_end, nu_IC_out, nu_IC_in);
                     } else if (simd_mode == 1) {
