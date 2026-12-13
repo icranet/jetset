@@ -453,10 +453,12 @@ struct ic_k1_terms {
 };
 
 struct ic_k1_cache {
-    double *tab;  // 6 consecutive arrays of seed_cap*gamma_cap doubles
+    double *tab;  // 3 arrays (up-scattering only) or 6 arrays (up + down) of seed_cap*gamma_cap doubles
     double *nu_seed, *gamma, cost;
     unsigned int seed_cap, gamma_cap, seed_size, gamma_size;
+    size_t tab_cap;  // allocated doubles in tab
     int valid;
+    int has_down;    // tab currently holds the 3 down-scattering arrays too
 };
 
 static pthread_key_t ic_k1_key;
@@ -474,12 +476,16 @@ static void ic_k1_key_create(void) {
 }
 
 // The table for (nu_seed, gamma grid, COST_IC_K1), rebuilt only when one of them changed. NULL if out of memory.
+// need_down == 0 builds only the 3 arrays used for up-scattering, in a compact 3*n block: nu_1_min, cost_down
+// and four_g2 are only read when down-scattering is enabled, so they are neither computed nor stored.
 static int ic_k1_table(struct ic_k1_terms *out, struct blob *pt, const double *nu_seed, unsigned int nu_seed_size,
-                       const double *gamma, unsigned int gamma_size) {
+                       const double *gamma, unsigned int gamma_size, int need_down) {
     unsigned int ID, ig;
-    double g, g2, nu_in, epsilon_0, cost_k1 = pt->core.COST_IC_K1;
+    double g, g2, nu_in, epsilon_0, four_nu, cost_k1 = pt->core.COST_IC_K1;
     struct ic_k1_cache *c;
     size_t n = (size_t) nu_seed_size * gamma_size;
+    size_t tab_doubles = (need_down ? 6u : 3u) * n;
+    size_t off_min, off_max, off_up, off_ge, off_down, off_four;
 
     pthread_once(&ic_k1_once, ic_k1_key_create);
     c = (struct ic_k1_cache *) pthread_getspecific(ic_k1_key);
@@ -490,39 +496,61 @@ static int ic_k1_table(struct ic_k1_terms *out, struct blob *pt, const double *n
             return 0;
         }
     }
-    if (c->valid && c->seed_size == nu_seed_size && c->gamma_size == gamma_size && c->cost == cost_k1
+    // Quick reject on the boundary samples before the two full memcmp() calls; the memcmp()
+    // checks are still required because the seed/gamma grids can share endpoints.
+    if (c->valid && c->seed_size == nu_seed_size && c->gamma_size == gamma_size
+        && c->has_down == need_down && c->cost == cost_k1
+        && (nu_seed_size == 0 ||
+            (c->nu_seed[0] == nu_seed[0] && c->nu_seed[nu_seed_size - 1] == nu_seed[nu_seed_size - 1]))
+        && (gamma_size == 0 ||
+            (c->gamma[0] == gamma[0] && c->gamma[gamma_size - 1] == gamma[gamma_size - 1]))
         && memcmp(c->nu_seed, nu_seed, nu_seed_size * sizeof(double)) == 0
         && memcmp(c->gamma, gamma, gamma_size * sizeof(double)) == 0) {
         goto fill_out;
     }
     c->valid = 0;
-    if (nu_seed_size > c->seed_cap || gamma_size > c->gamma_cap) {
+    if (nu_seed_size > c->seed_cap || gamma_size > c->gamma_cap || tab_doubles > c->tab_cap) {
         free(c->tab); free(c->nu_seed); free(c->gamma);
-        c->tab = (double *) malloc(6 * n * sizeof(double));
+        c->tab = (double *) malloc(tab_doubles * sizeof(double));
         c->nu_seed = (double *) malloc(nu_seed_size * sizeof(double));
         c->gamma = (double *) malloc(gamma_size * sizeof(double));
         if (c->tab == NULL || c->nu_seed == NULL || c->gamma == NULL) {
             free(c->tab); free(c->nu_seed); free(c->gamma);
             c->tab = NULL; c->nu_seed = NULL; c->gamma = NULL;
             c->seed_cap = c->gamma_cap = 0;
+            c->tab_cap = 0;
             return 0;
         }
         c->seed_cap = nu_seed_size;
         c->gamma_cap = gamma_size;
+        c->tab_cap = tab_doubles;
+    }
+    if (need_down) {
+        off_min = 0; off_max = 1; off_up = 2; off_ge = 3; off_down = 4; off_four = 5;
+    } else {
+        off_min = off_down = off_four = 0;  // not stored
+        off_max = 0; off_up = 1; off_ge = 2;
     }
     for (ID = 0; ID < nu_seed_size; ID++) {
         nu_in = nu_seed[ID];
         epsilon_0 = HPLANCK * nu_in*one_by_MEC2;
+        four_nu = 4.0 * nu_in;  // same (4.0*nu_in) subexpression the original evaluates for every gamma
         for (ig = 0; ig < gamma_size; ig++) {
             size_t i = (size_t) ID * gamma_size + ig;
+            double eg;
             g = gamma[ig];
             g2 = g*g;
-            c->tab[0*n+i] = nu_in/(4.0*g2);
-            c->tab[1*n+i] = 4.0 * nu_in * g2 / (1.0 + 4.0*g*epsilon_0);
-            c->tab[4*n+i] = cost_k1 / (4.0*(g2*g2) * nu_in);
-            c->tab[5*n+i] = 4.0*g2;
-            c->tab[3*n+i] = 4.0*g*epsilon_0;
-            c->tab[2*n+i] = cost_k1 / ((g2) *nu_in);
+            eg = 4.0*g*epsilon_0;  // Gamma_e, also the 4.0*g*epsilon_0 term of nu_1_max
+            if (need_down) {
+                double four_g2 = 4.0*g2;
+                double g4 = g2*g2;
+                c->tab[off_min*n+i] = nu_in/four_g2;
+                c->tab[off_down*n+i] = cost_k1 / (4.0*g4*nu_in);
+                c->tab[off_four*n+i] = four_g2;
+            }
+            c->tab[off_max*n+i] = four_nu * g2 / (1.0 + eg);
+            c->tab[off_ge*n+i] = eg;
+            c->tab[off_up*n+i] = cost_k1 / (g2 *nu_in);
         }
     }
     memcpy(c->nu_seed, nu_seed, nu_seed_size * sizeof(double));
@@ -530,10 +558,16 @@ static int ic_k1_table(struct ic_k1_terms *out, struct blob *pt, const double *n
     c->seed_size = nu_seed_size;
     c->gamma_size = gamma_size;
     c->cost = cost_k1;
+    c->has_down = need_down;
     c->valid = 1;
 fill_out:
-    out->nu_1_min = c->tab; out->nu_1_max = c->tab + n; out->cost_up = c->tab + 2*n;
-    out->Gamma_e = c->tab + 3*n; out->cost_down = c->tab + 4*n; out->four_g2 = c->tab + 5*n;
+    if (c->has_down) {
+        out->nu_1_min = c->tab; out->nu_1_max = c->tab + n; out->cost_up = c->tab + 2*n;
+        out->Gamma_e = c->tab + 3*n; out->cost_down = c->tab + 4*n; out->four_g2 = c->tab + 5*n;
+    } else {
+        out->nu_1_min = NULL; out->nu_1_max = c->tab; out->cost_up = c->tab + n;
+        out->Gamma_e = c->tab + 2*n; out->cost_down = NULL; out->four_g2 = NULL;
+    }
     return 1;
 }
 
@@ -543,12 +577,10 @@ static inline __attribute__((always_inline)) double f_compton_K1_tab(const struc
     double rate, a, c, k, epsilon_1;
 
     rate = 0.0;
-    if (nu_IC_out >= t->nu_1_min[i] && nu_IC_out < nu_IC_in) {
-        if (down_scattering == 1) {
-            k = t->four_g2[i]*nu_IC_out/nu_IC_in;
-            rate = k-1;
-            rate *= t->cost_down[i];
-        }
+    if (down_scattering == 1 && nu_IC_out >= t->nu_1_min[i] && nu_IC_out < nu_IC_in) {
+        k = t->four_g2[i]*nu_IC_out/nu_IC_in;
+        rate = k-1;
+        rate *= t->cost_down[i];
     }
     if (nu_IC_out >= nu_IC_in && nu_IC_out <= t->nu_1_max[i]) {
         epsilon_1 = HPLANCK * nu_IC_out*one_by_MEC2;
@@ -824,7 +856,8 @@ double integrale_IC(struct blob *pt, const double *nu_seed, const double *n_seed
     struct ic_k1_terms k1_t;
     int have_k1_tab = 0;
     if (pt->core.bulk_compton == 0) {
-        have_k1_tab = ic_k1_table(&k1_t, pt, nu_seed, nu_seed_size, griglia_gamma_Ne_log_IC, gamma_grid_size);
+        int need_down = (pt->core.do_IC_down_scattering == 1);
+        have_k1_tab = ic_k1_table(&k1_t, pt, nu_seed, nu_seed_size, griglia_gamma_Ne_log_IC, gamma_grid_size, need_down);
     }
 
     // Ne_IC does not depend on the seed point. It is exactly 0 from gamma_end up (above the electron gamma_max), so
