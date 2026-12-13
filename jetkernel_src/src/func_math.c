@@ -10,6 +10,7 @@
 //#include "libmia.h"
 #include "Blazar_SED.h"
 #include "nrutil.h"
+#include "ntot_pow10.h"
 
 /**
  * \file funz_math.c
@@ -516,6 +517,9 @@ double integrale_simp_log_struct(double (*pf)(struct blob *, double),
 // INTEGRAZIONE TRAPEZOIDALE CON INT CHIUSO E GRIGLIA  EQUI_LOG
 //============================================================================
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 double integrale_trap_log_struct(double (*pf) (struct blob *, double x), struct blob * pt, double a, double b, unsigned int n_intervalli) {
     double integr, k, griglia, ordinata, ordinata1, log10_a;
     double delta;
@@ -549,6 +553,41 @@ double integrale_trap_log_struct(double (*pf) (struct blob *, double x), struct 
 
     f_k = f1;
     ordinata = pow(10, log10_a+(delta * ((1) / ((double) n_intervalli - 1))));
+#if defined(__x86_64__) && defined(__GNUC__)
+    // Vector fast path: the nodes are consumed in the original order so the
+    // trapezoidal sum below is bit-for-bit identical to the scalar loop.
+    if (ntot_pow10_use_avx2() && n_intervalli >= 4) {
+        const double denom = (double) n_intervalli - 1.0;
+        const unsigned int niter = n_intervalli - 3;  // k = 1 .. n_intervalli-3
+        unsigned int kk = 0;
+        for (; kk + 4 <= niter; kk += 4) {
+            double xs[4] __attribute__((aligned(32)));
+            double gs[4] __attribute__((aligned(32)));
+            for (int j = 0; j < 4; j++) {
+                xs[j] = log10_a + delta * ((double) (kk + 2 + (unsigned int) j) / denom);
+            }
+            ntot_pow10_4(xs, gs);
+            for (int j = 0; j < 4; j++) {
+                unsigned int node = kk + 2 + (unsigned int) j;
+                griglia = gs[j] - ordinata;
+                f_k1 = (node == n_intervalli - 2) ? f_last_start : pf(pt, gs[j]);
+                integr += griglia * (f_k + f_k1);
+                ordinata = gs[j];
+                f_k = f_k1;
+            }
+        }
+        for (; kk < niter; kk++) {
+            unsigned int node = kk + 2;
+            double g = pow(10.0, log10_a + delta * ((double) node / denom));
+            griglia = g - ordinata;
+            f_k1 = (node == n_intervalli - 2) ? f_last_start : pf(pt, g);
+            integr += griglia * (f_k + f_k1);
+            ordinata = g;
+            f_k = f_k1;
+        }
+        return 0.5 * integr;
+    }
+#endif
     for (k = 1; k < n_intervalli - 2; k = k + 1.0) {
         ordinata1 = pow(10, log10_a+(delta * ((k + 1) / ((double) n_intervalli - 1))));
         griglia = ordinata1 - ordinata;
