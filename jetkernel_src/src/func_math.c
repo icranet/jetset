@@ -548,12 +548,13 @@ double integrale_trap_log_struct(double (*pf) (struct blob *, double x), struct 
     integr += griglia * (f_last_start + f_b);
 
     f_k = f1;
+    ordinata = pow(10, log10_a+(delta * ((1) / ((double) n_intervalli - 1))));
     for (k = 1; k < n_intervalli - 2; k = k + 1.0) {
-        ordinata = pow(10, log10_a+(delta * (k / ((double) n_intervalli - 1))));
         ordinata1 = pow(10, log10_a+(delta * ((k + 1) / ((double) n_intervalli - 1))));
         griglia = ordinata1 - ordinata;
         f_k1 = (k + 1 == (double) n_intervalli - 2) ? f_last_start : pf(pt, ordinata1);
         integr += griglia * (f_k + f_k1);
+        ordinata = ordinata1;
         f_k = f_k1;
     }
     return 0.5 * integr;

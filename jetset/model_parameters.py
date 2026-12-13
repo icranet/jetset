@@ -16,6 +16,9 @@ __all__=['ModelParameter','ModelParameterArray','Value']
 # expression once (both immutable), instead of every time.
 _UNITS = {}
 _EXPRESSIONS = {}
+_UNIT_FREE_EXPR = {}
+_EVAL_GLOBALS = {"np": np, "u": u, "__builtins__": __builtins__}
+_UNIT_ATTR_NAMES = frozenset(('u', 'to', 'to_value', 'unit', 'value', 'cgs', 'si', 'decompose', 'in_units'))
 _warning_filter = None
 
 
@@ -32,6 +35,19 @@ def _compiled(expression):
     if code is None:
         code = _EXPRESSIONS[expression] = compile(expression, '<string>', 'eval')
     return code
+
+
+def _is_unit_free_expr(expression):
+    flag = _UNIT_FREE_EXPR.get(expression)
+    if flag is None:
+        code = _compiled(expression)
+        if _UNIT_ATTR_NAMES.intersection(code.co_names):
+            flag = False
+        else:
+            tree = ast.parse(expression, mode='eval')
+            flag = not any(isinstance(n, (ast.Add, ast.Sub)) for n in ast.walk(tree))
+        _UNIT_FREE_EXPR[expression] = flag
+    return flag
 
 class SettingDependentParError(Exception):
     """custom error for dependent error"""
@@ -627,12 +643,16 @@ class ModelParameter(object):
        
         if type(self._depending_par_expr) == str:
             _par_values = {}
-            for _user_par_ in self._master_pars:
-                if _user_par_.adimensional:
+            if _is_unit_free_expr(self._depending_par_expr):
+                for _user_par_ in self._master_pars:
                     _par_values[_user_par_.name] = _user_par_.val_lin
-                else:
-                    _par_values[_user_par_.name] = _user_par_.val_lin*_parse_unit(_user_par_.units)
-            res = eval(_compiled(self._depending_par_expr), {"np": np, "u": u, "__builtins__": __builtins__}, _par_values)
+            else:
+                for _user_par_ in self._master_pars:
+                    if _user_par_.adimensional:
+                        _par_values[_user_par_.name] = _user_par_.val_lin
+                    else:
+                        _par_values[_user_par_.name] = _user_par_.val_lin*_parse_unit(_user_par_.units)
+            res = eval(_compiled(self._depending_par_expr), _EVAL_GLOBALS, _par_values)
         elif callable(self._depending_par_expr) is True:
             _par_values={}
             for ID, _user_par_ in enumerate(self._master_pars):

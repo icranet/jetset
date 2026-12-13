@@ -115,6 +115,10 @@ double Sync_self_abs_int(struct blob *pt,unsigned int  ID, double nu_sync){
     }
     delta=x2-x1;
     a=(y2-y1)/delta;
+    // F_K_53 / F_K_ave are >= 0 and g*g > 0, so a >= 0 always produces a >= 0, which is clamped to 0.0 below.
+    if (a >= 0.0) {
+        return 0.0;
+    }
     g=pt->emitters.griglia_gamma_Ne_log[ID];
     if (pt->core.Sync_kernel==0){
     	y=(nu_sync/(g*g))*pt->Sync.C2_Sync_K53;
@@ -404,22 +408,28 @@ double integrale_Sync(double (*pf) (struct blob *, unsigned int  ID, double nu_s
         if (pf == &F_int_fix){
             log_c2 = log10(pt->Sync.C2_Sync_K53);
             for (ID = 0; ID < pt->emitters.gamma_grid_size ; ID++){
+                double ne = pt->emitters.Ne[ID];
+                if (ne == 0.0) continue;
                 log_y = log_nu_sync + log_c2 - 2.0 * log_gamma_grid[ID];
-                Integrand_over_gamma_grid[ID] = F_K_53_log(pt, log_y) * pt->emitters.Ne[ID];
+                Integrand_over_gamma_grid[ID] = F_K_53_log(pt, log_y) * ne;
             }
         }
         if (pf == &F_int_ave){
             log_c2 = log10(pt->Sync.C2_Sync_K_AVE);
             for (ID = 0; ID < pt->emitters.gamma_grid_size ; ID++){
+                double ne = pt->emitters.Ne[ID];
+                if (ne == 0.0) continue;
                 log_y = log_nu_sync + log_c2 - 2.0 * log_gamma_grid[ID];
-                Integrand_over_gamma_grid[ID] = F_K_ave_log(pt, log_y) * pt->emitters.Ne[ID];
+                Integrand_over_gamma_grid[ID] = F_K_ave_log(pt, log_y) * ne;
             }
         }
         if (pf == &F_int_fix_parallel){
             log_c2 = log10(pt->Sync.C2_Sync_K53);
             for (ID = 0; ID < pt->emitters.gamma_grid_size ; ID++){
+                double ne = pt->emitters.Ne[ID];
+                if (ne == 0.0) continue;
                 log_y = log_nu_sync + log_c2 - 2.0 * log_gamma_grid[ID];
-                Integrand_over_gamma_grid[ID] = F_K_23_log(pt, log_y) * pt->emitters.Ne[ID];
+                Integrand_over_gamma_grid[ID] = F_K_23_log(pt, log_y) * ne;
             }
         }
     }else{
