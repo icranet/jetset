@@ -30,6 +30,21 @@ from .cosmo_tools import  Cosmo
 
 __all__=['FitModel']
 
+# eval() needs a globals dict; the composite expression is immutable between
+# setter calls, so both the code object and the globals can be reused. The
+# code object is cached by expression string at module level so it never
+# becomes part of the picklable instance state.
+_COMPOSITE_EVAL_GLOBALS = {"np": np, "__builtins__": __builtins__}
+_COMPOSITE_EXPRESSIONS = {}
+
+
+def _compiled_composite_expression(expression):
+    code = _COMPOSITE_EXPRESSIONS.get(expression)
+    if code is None:
+        code = _COMPOSITE_EXPRESSIONS[expression] = compile(expression, '<composite_expr>', 'eval')
+    return code
+
+
 class CompositeModelContainer(object):
 
     """Container that manages component models inside a composite fit model.
@@ -551,11 +566,13 @@ class FitModel(Model):
         else:
             try:
                 _components_namespace = {key: 1.0 for key in self.components._components_value_dict}
-                eval(expr_string, {"np": np, "__builtins__": __builtins__}, _components_namespace)
+                eval(expr_string, _COMPOSITE_EVAL_GLOBALS, _components_namespace)
             except Exception as e:
                 raise RuntimeError('function string not valid',e)
 
         self._composite_expr=expr_string
+        if expr_string is not None:
+            _compiled_composite_expression(expr_string)
 
     def _eval_composite_func(self,loglog):
         #transform each key into a local var
@@ -566,7 +583,8 @@ class FitModel(Model):
             else:
                 _components_namespace[key] = val
 
-        return eval(self.composite_expr, {"np": np, "__builtins__": __builtins__}, _components_namespace)
+        code = _compiled_composite_expression(self.composite_expr)
+        return eval(code, _COMPOSITE_EVAL_GLOBALS, _components_namespace)
 
     def _eval_model(self, lin_nu, log_nu, loglog,fill_SED):
         lin_model = np.zeros(lin_nu.shape)
